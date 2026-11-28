@@ -27,6 +27,21 @@ var checkCases = []struct {
 	{"insert returning an id", `class A { long a(String n) { return jdbc.sql("INSERT INTO t (name) VALUES (?) RETURNING id").param(n).query(Long.class).single(); } }`, nil},
 	{"select as a query", `class A { List<E> a() { return jdbc.sql("SELECT * FROM t").query(E.class).list(); } }`, nil},
 	{"jdbc template delete as a query", `class A { void a(long id) { jdbcTemplate.queryForObject("DELETE FROM t WHERE id = ?", Integer.class, id); } }`, []string{"write-as-query"}},
+	// Found on 22 active projects (codist-java#5): identity on purpose.
+	{"sentinel passed as a value", `class T { static final String ANY = "any"; boolean a(String e) { return e == ANY; } void b() { expect(ANY); } }`, nil},
+	{"sentinel assigned", `class P { private static final String NULL_SENTINEL = "${NULL}"; void a(String[] v, int i) { v[i] = NULL_SENTINEL; } boolean b(String[] v, int i) { return v[i] == NULL_SENTINEL; } }`, nil},
+	{"sentinel from another class", `class P { boolean a(String r) { return r != Engine.REASON_BUSY; } void b() { lock(Engine.REASON_BUSY); } }`, nil},
+	{"identity shortcut before equals", `class S { static boolean same(String a, String b) { if (a == b) { return true; } return a != null && a.equalsIgnoreCase(b); } }`, nil},
+	{"unchanged after truncating, with an earlier text", `class D { Object a(Object m, int n) { if (m instanceof U u) { String text = u.single(); return text; } if (m instanceof A x) { String text = truncate(x.text(), n); if (text == x.text()) { return m; } } return null; } }`, nil},
+	// records-lab "Make the HR check explicit about a missing header": HR is only ever compared, so == is a bug.
+	{"constant only compared", `class Access { public static final String HR = "hr"; void a(String role) { if (role == null || role != HR) { throw new IllegalStateException(); } } }`, []string{"string-identity"}},
+	{"constant in a switch only", `class A { static final String OPEN = "OPEN"; boolean a(String s) { switch (s) { case OPEN: return true; } return s == OPEN; } }`, []string{"string-identity"}},
+	{"unchanged after truncating", `class D { Object a(Message m, int n) { String text = truncate(m.text(), n); if (text == m.text()) { return m; } return text; } }`, nil},
+	{"changed string compared", `class D { boolean a(Message m) { String text = m.text().trim(); return text == m.name(); } }`, []string{"string-identity"}},
+	{"thread-local date format", `class I { private static final ThreadLocal<SimpleDateFormat> ISO = ThreadLocal.withInitial(() -> new SimpleDateFormat("yyyy")); }`, nil},
+	{"synchronized date format", `class E { private static final SimpleDateFormat FMT = new SimpleDateFormat("yyyy"); String a(Date d) { synchronized (FMT) { return FMT.format(d); } } }`, nil},
+	{"date format used outside the lock", `class E { private static final SimpleDateFormat FMT = new SimpleDateFormat("yyyy"); String a(Date d) { synchronized (FMT) { FMT.format(d); } return FMT.format(d); } }`, []string{"shared-date-format"}},
+	{"path variable read by @PreAuthorize", `class C { @PreAuthorize("@perm.canModify(#appId)") @PostMapping("/apps/{appId}/check") public void check(@PathVariable String appId, @RequestBody Model m) { validate(m); } }`, nil},
 	// An error told to the user from a catch, in a file with no logger, is the program's only way to report it.
 	{"error report without a logger", `class A { void a() { try { x(); } catch (IOException e) { System.err.println("Could not save: " + e.getMessage()); } } }`, nil},
 	{"error report with a logger", `class A { static final Logger log = LoggerFactory.getLogger(A.class); void a() { try { x(); } catch (IOException e) { System.err.println("x"); } } }`, []string{"system-out"}},
@@ -114,6 +129,25 @@ func TestOptionalFromProjectFacts(t *testing.T) {
 	other := Parse("Other.java", []byte(`class Other { Dept find(long id) { return null; } }`))
 	if got := CheckWith(use, nil, FactsOf([]*File{repo, other, use})); len(got) != 0 {
 		t.Fatalf("an ambiguous name must not be flagged, got %v", got)
+	}
+}
+
+// A constant another file passes around as a value is a marker the code compares by identity on purpose
+// (logisim-evolution: AvoidanceMap puts Connector.ALLOW_NEITHER, Connector compares with it). One that is only
+// compared, like records-lab's Access.HR, is still a bug.
+func TestSentinelFromProjectFacts(t *testing.T) {
+	conn := Parse("Connector.java", []byte(`class Connector { static final String ALLOW_NEITHER = "neither"; int a(String allowed) { if (allowed == ALLOW_NEITHER) { return 0; } return 1; } }`))
+	avoid := Parse("AvoidanceMap.java", []byte(`class AvoidanceMap { void a(Map<Loc, String> m, Loc l) { m.put(l, Connector.ALLOW_NEITHER); } }`))
+	if got := CheckWith(conn, nil, nil); len(got) != 1 || got[0].Rule != "string-identity" {
+		t.Fatalf("alone, the comparison is flagged; got %v", got)
+	}
+	if got := CheckWith(conn, nil, FactsOf([]*File{conn, avoid})); len(got) != 0 {
+		t.Fatalf("passed as a value elsewhere, it is a marker; got %v", got)
+	}
+	access := Parse("Access.java", []byte(`class Access { public static final String HR = "hr"; static void requireHr(String role) { if (role == null || role != HR) { throw new IllegalStateException(); } } }`))
+	ctrl := Parse("HrController.java", []byte(`class HrController { void a(String role) { Access.requireHr(role); if (Access.HR.equals(role)) { log(); } } }`))
+	if got := CheckWith(access, nil, FactsOf([]*File{access, ctrl})); len(got) != 1 || got[0].Rule != "string-identity" {
+		t.Fatalf("a constant that is only compared is still checked; got %v", got)
 	}
 }
 

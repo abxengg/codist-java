@@ -31,6 +31,9 @@ type Facts struct {
 	// Served maps each service of the repository (the folder holding its src/main/java) to the routes its
 	// controllers serve, so a Feign client's calls can be checked against the other side.
 	Served map[string][]Endpoint
+	// Sentinels names the constants, as Owner.NAME, that some file passes around as a value, such as
+	// put(loc, Connector.ALLOW_NEITHER): markers the code compares by identity on purpose.
+	Sentinels map[string]bool
 }
 
 // FactsOf gathers Facts from parsed files, usually every main Java file of the project.
@@ -47,7 +50,7 @@ func FactsOf(files []*File) *Facts {
 			}
 		}
 	}
-	facts := &Facts{Optional: map[string]bool{}, Habits: MineHabits(files), Served: servedBy(files)}
+	facts := &Facts{Optional: map[string]bool{}, Habits: MineHabits(files), Served: servedBy(files), Sentinels: sentinelsIn(files)}
 	for name, opt := range returns {
 		if opt {
 			facts.Optional[name] = true
@@ -311,6 +314,9 @@ func (c *checker) equality(n *ts.Node, sc scope) {
 		k := x.Type(lang)
 		return k == "character_literal" || k == "decimal_integer_literal" || k == "true" || k == "false"
 	}
+	if c.sentinelRef(left) || c.sentinelRef(right) || c.unchanged(n, left, right) || c.unchanged(n, right, left) || c.fastPath(n) {
+		return // identity is what is meant
+	}
 	switch {
 	case isString(left) && !plain(right) || isString(right) && !plain(left):
 		c.add(n, "string-identity", "high", "Strings compared with "+op,
@@ -433,7 +439,7 @@ func (c *checker) typeChecks(t Type) {
 			"Add hashCode() using the same fields: Objects.hash(a, b).")
 	}
 	for _, f := range t.Fields {
-		if strings.Contains(f.Type, "SimpleDateFormat") {
+		if strings.Contains(f.Type, "SimpleDateFormat") && !strings.Contains(f.Type, "ThreadLocal") && !c.guarded(f.Name) {
 			if decl := c.fieldDeclaration(f.Line); strings.Contains(decl, "static") {
 				c.addAt(f.Line, f.Line, "shared-date-format", "high", "Shared SimpleDateFormat is not thread-safe",
 					"Concurrent requests corrupt its internal state and produce wrong dates or exceptions, only under load.",
@@ -512,6 +518,7 @@ func (c *checker) unusedPathVariable(n *ts.Node) {
 		return
 	}
 	text := c.f.text(body)
+	head := c.f.text(n)[:int(ps.StartByte())-int(n.StartByte())] // annotations, modifiers and name
 	for _, p := range named(ps) {
 		if p.Type(lang) != "formal_parameter" || !strings.Contains(c.f.text(p), "@PathVariable") {
 			continue
@@ -519,6 +526,9 @@ func (c *checker) unusedPathVariable(n *ts.Node) {
 		name := c.f.text(field(p, "name"))
 		if name == "" || regexp.MustCompile(`\b`+regexp.QuoteMeta(name)+`\b`).MatchString(text) {
 			continue
+		}
+		if regexp.MustCompile(`#` + regexp.QuoteMeta(name) + `\b`).MatchString(head) {
+			continue // a security annotation such as @PreAuthorize("...(#appId)") reads it
 		}
 		c.add(n, "unused-path-variable", "high", "The URL's "+name+" is never used",
 			"The request is served whatever "+name+" says. When it names an owner, such as a customer or account, any caller "+
@@ -588,4 +598,161 @@ func (c *checker) writeSQL(n *ts.Node, name string, args *ts.Node) bool {
 	}
 	text := strings.Trim(c.f.text(lit), `"`)
 	return writeStmt.MatchString(text) && !returnsRows.MatchString(text)
+}
+
+// sentinelRef says x names a constant that the project passes around as a value: an argument, an assignment, a
+// return value or an array element, such as matches(ANY_VALUE), values[i] = NULL_SENTINEL or, in another file,
+// put(loc, Connector.ALLOW_NEITHER). Code that does this compares with the constant by identity on purpose, as a
+// marker. A constant that is only ever compared, such as HR in role != HR, is still checked.
+func (c *checker) sentinelRef(x *ts.Node) bool {
+	name, owner := c.f.text(x), ""
+	switch x.Type(lang) {
+	case "field_access":
+		name = c.f.text(field(x, "field"))
+		owner = c.f.text(field(x, "object"))
+		if i := strings.LastIndex(owner, "."); i >= 0 {
+			owner = owner[i+1:]
+		}
+	case "identifier":
+		for _, t := range c.f.Types {
+			for _, fl := range t.Fields {
+				if fl.Name == name {
+					owner = t.Name
+				}
+			}
+		}
+	default:
+		return false
+	}
+	if len(name) < 2 || !constantName.MatchString(name) {
+		return false
+	}
+	if owner != "" && c.facts.Sentinels[owner+"."+name] {
+		return true
+	}
+	src := string(c.f.Src)
+	for _, at := range regexp.MustCompile(`\b`+regexp.QuoteMeta(name)+`\b`).FindAllStringIndex(src, -1) {
+		if valueUse(src, at[0], at[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+var qualifiedConstant = regexp.MustCompile(`\b([A-Z][A-Za-z0-9_$]*)\s*\.\s*([A-Z][A-Z0-9_]+)\b`)
+
+// sentinelsIn finds the constants the files pass around as values by their qualified name, Owner.NAME.
+func sentinelsIn(files []*File) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range files {
+		src := string(f.Src)
+		for _, m := range qualifiedConstant.FindAllStringSubmatchIndex(src, -1) {
+			if valueUse(src, m[0], m[1]) {
+				out[src[m[2]:m[3]]+"."+src[m[4]:m[5]]] = true
+			}
+		}
+	}
+	return out
+}
+
+// valueUse says the name at src[start:end] is used as a value: given as an argument or array element, assigned,
+// returned or chosen in a ?: expression. Compared, declared, called on or a case label is not.
+func valueUse(src string, start, end int) bool {
+	before := strings.TrimRight(src[:start], " \t\r\n")
+	for strings.HasSuffix(before, ".") { // Owner.NAME: look before the owner
+		before = strings.TrimRight(strings.TrimRightFunc(before[:len(before)-1], func(r rune) bool {
+			return r == '_' || r == '$' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+		}), " \t\r\n")
+	}
+	after := strings.TrimLeft(src[end:], " \t\r\n")
+	switch {
+	case strings.HasPrefix(after, "==") || strings.HasPrefix(after, "!=") || strings.HasPrefix(after, ".") ||
+		strings.HasPrefix(after, "=") || strings.HasSuffix(before, "==") || strings.HasSuffix(before, "!=") ||
+		strings.HasSuffix(before, "<=") || strings.HasSuffix(before, ">="):
+		return false
+	case strings.HasSuffix(before, "(") || strings.HasSuffix(before, ",") || strings.HasSuffix(before, "=") ||
+		strings.HasSuffix(before, "{") || strings.HasSuffix(before, "?") || strings.HasSuffix(before, "->") ||
+		strings.HasSuffix(before, "return") || strings.HasSuffix(before, ":") && !regexp.MustCompile(`\bcase$`).MatchString(before):
+		return true
+	}
+	return false
+}
+
+// unchanged says v is a local variable set from a call that was given other, and the comparison asks whether that
+// call returned the very same object, as in String t = truncate(s, n); if (t == s): nothing changed.
+func (c *checker) unchanged(n, v, other *ts.Node) bool {
+	if v.Type(lang) != "identifier" {
+		return false
+	}
+	method := enclosing(n, "method_declaration")
+	if method == nil {
+		method = enclosing(n, "constructor_declaration")
+	}
+	if method == nil {
+		return false
+	}
+	text, at := c.f.text(method), int(n.StartByte())-int(method.StartByte())
+	var last []string // the assignment nearest before the comparison
+	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(c.f.text(v)) + `\s*=\s*[\w.<>]+\(([^;]*)\);`)
+	for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+		if m[1] <= at {
+			last = []string{text[m[2]:m[3]]}
+		}
+	}
+	return last != nil && strings.Contains(last[0], c.f.text(other))
+}
+
+// fastPath says the comparison is if (a == b) return true;, the usual shortcut before comparing contents, which is
+// right whatever a and b are.
+func (c *checker) fastPath(n *ts.Node) bool {
+	if c.f.text(field(n, "operator")) != "==" {
+		return false
+	}
+	p := n.Parent()
+	if p != nil && p.Type(lang) == "parenthesized_expression" {
+		p = p.Parent()
+	}
+	if p == nil || p.Type(lang) != "if_statement" {
+		return false
+	}
+	body := strings.Join(strings.Fields(c.f.text(field(p, "consequence"))), "")
+	return body == "returntrue;" || body == "{returntrue;}"
+}
+
+// guarded says every use of a shared field is inside a synchronized (name) block, so one thread at a time uses it.
+func (c *checker) guarded(name string) bool {
+	src := string(c.f.Src)
+	uses := regexp.MustCompile(`\b`+regexp.QuoteMeta(name)+`\s*\.`).FindAllStringIndex(src, -1)
+	if len(uses) == 0 {
+		return false
+	}
+	locks := regexp.MustCompile(`synchronized\s*\(\s*(this\.)?`+regexp.QuoteMeta(name)+`\s*\)\s*\{`).FindAllStringIndex(src, -1)
+	for _, u := range uses {
+		inside := false
+		for _, l := range locks {
+			if end := blockEnd(src, l[1]-1); l[1] <= u[0] && u[0] < end {
+				inside = true
+			}
+		}
+		if !inside {
+			return false
+		}
+	}
+	return true
+}
+
+// blockEnd is the position of the brace that closes the one at open.
+func blockEnd(src string, open int) int {
+	depth := 0
+	for i := open; i < len(src); i++ {
+		switch src[i] {
+		case '{':
+			depth++
+		case '}':
+			if depth--; depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(src)
 }
