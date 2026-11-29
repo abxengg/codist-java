@@ -67,7 +67,7 @@ func CheckWith(f *File, lines map[int]bool, facts *Facts) []Issue {
 	if facts == nil {
 		facts = &Facts{}
 	}
-	c := &checker{f: f, lines: lines, test: strings.Contains(f.Path, "/src/test/"), facts: facts}
+	c := &checker{f: f, lines: lines, test: strings.Contains("/"+f.Path, "/src/test/"), facts: facts}
 	c.walk(f.Root, scope{})
 	c.habitIssues(facts.Habits)
 	for _, t := range f.Types {
